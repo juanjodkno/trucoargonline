@@ -13,7 +13,7 @@ const userService_1 = require("../auth/userService");
 const activeGameRegistry_1 = require("./activeGameRegistry");
 const TEAM_TANTOS_MS = 3000;
 const TEAM_LAST_CARD_MS = 1000;
-const TEAM_CHOICE_MS = 30_000;
+const TEAM_CHOICE_MS = 80_000;
 const teamRooms = new Map();
 const pendingTeamCreations = new Set();
 const pendingTeamJoins = new Set();
@@ -414,7 +414,7 @@ function finishTeamMatchByForfeit(io, room, loser, reason) {
         roomLog(room, `🏳️ ${loser.userId} abandonó la partida. Equipo ${winnerTeam} gana el partido.`);
     }
     else {
-        roomLog(room, `📡 ${loser.userId} no volvió dentro de 45 segundos. Equipo ${winnerTeam} gana por desconexión.`);
+        roomLog(room, `📡 ${loser.userId} no volvió dentro de 180 segundos. Equipo ${winnerTeam} gana por desconexión.`);
     }
     sendRoomState(io, room);
     void settleTeamFinancials(io, room, winnerTeam, reason);
@@ -444,8 +444,8 @@ function startTeamDisconnectGrace(io, room, seat) {
     if (firstDisconnect)
         pauseTeamTurnTimer(room);
     if (!room.disconnectDeadlines[seat.seat]) {
-        room.disconnectDeadlines[seat.seat] = Date.now() + 45000;
-        roomLog(room, `📡 ${seat.userId} perdió la conexión. Esperando 45 segundos para que vuelva.`);
+        room.disconnectDeadlines[seat.seat] = Date.now() + 180000;
+        roomLog(room, `📡 ${seat.userId} perdió la conexión. Esperando 180 segundos para que vuelva.`);
     }
     ensureTeamDisconnectInterval(io, room);
     io.to(room.roomId).emit('team_disconnect_tick', { roomId: room.roomId, players: teamDisconnectSnapshot(room) });

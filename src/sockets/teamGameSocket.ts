@@ -19,7 +19,7 @@ import {
 
 const TEAM_TANTOS_MS = 3000;
 const TEAM_LAST_CARD_MS = 1000;
-const TEAM_CHOICE_MS = 30_000;
+const TEAM_CHOICE_MS = 80_000;
 type TeamPhase = 'WAITING' | 'CHOOSING_TEAMMATE' | 'PLAYING' | 'MATCH_OVER';
 type TeamCallKind = 'TRUCO' | 'ENVIDO' | 'FLOR';
 
@@ -566,7 +566,7 @@ function finishTeamMatchByForfeit(io: Server, room: TeamRoom, loser: TeamSeat, r
   if (reason === 'ABANDON') {
     roomLog(room, `🏳️ ${loser.userId} abandonó la partida. Equipo ${winnerTeam} gana el partido.`);
   } else {
-    roomLog(room, `📡 ${loser.userId} no volvió dentro de 45 segundos. Equipo ${winnerTeam} gana por desconexión.`);
+    roomLog(room, `📡 ${loser.userId} no volvió dentro de 180 segundos. Equipo ${winnerTeam} gana por desconexión.`);
   }
   sendRoomState(io, room);
   void settleTeamFinancials(io, room, winnerTeam, reason);
@@ -596,8 +596,8 @@ function startTeamDisconnectGrace(io: Server, room: TeamRoom, seat: TeamSeat) {
   if (firstDisconnect) pauseTeamTurnTimer(room);
 
   if (!room.disconnectDeadlines[seat.seat]) {
-    room.disconnectDeadlines[seat.seat] = Date.now() + 45000;
-    roomLog(room, `📡 ${seat.userId} perdió la conexión. Esperando 45 segundos para que vuelva.`);
+    room.disconnectDeadlines[seat.seat] = Date.now() + 180000;
+    roomLog(room, `📡 ${seat.userId} perdió la conexión. Esperando 180 segundos para que vuelva.`);
   }
   ensureTeamDisconnectInterval(io, room);
   io.to(room.roomId).emit('team_disconnect_tick', { roomId: room.roomId, players: teamDisconnectSnapshot(room) });
