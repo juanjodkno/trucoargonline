@@ -539,7 +539,7 @@
         <strong id="teammatePrompt"></strong> · <span id="teammateCountdown"></span>
         <form id="teammateForm" class="hidden" style="margin-top:8px">
           <select id="teammateSelect" aria-label="Compañero" required></select>
-          <button type="submit" class="btn">Confirmar compañero</button>
+          <button id="confirmTeammate" type="submit" class="btn">Confirmar compañero</button>
         </form>
       </div>
       <div style="display:flex;justify-content:center;margin-top:16px">
@@ -789,17 +789,77 @@
 
     let teammateCountdownUntil = 0;
     let teammateChoicesKey = '';
+    function reportChoiceVisibility() {
+      if (!socket.connected || !state?.teammateChoice?.canChoose || activeRoomId !== state.roomId) return;
+      const visible = document.visibilityState === 'visible' &&
+        (!window.frameElement || window.frameElement.getClientRects().length > 0);
+      socket.emit('team_choice_visibility', { roomId: activeRoomId, visible });
+    }
+    document.addEventListener('visibilitychange', reportChoiceVisibility);
+    setInterval(reportChoiceVisibility, 3000);
     function updateTeammateCountdown() {
+      if (state?.teammateChoice?.paused) {
+        const left = Math.max(0, Math.ceil((teammateCountdownUntil - performance.now()) / 1000));
+        $('teammateCountdown').textContent = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') + ' para volver';
+        return;
+      }
       $('teammateCountdown').textContent = Math.max(0, Math.ceil((teammateCountdownUntil - performance.now()) / 1000)) + ' s';
     }
     setInterval(() => {
       if (state?.phase === 'CHOOSING_TEAMMATE') updateTeammateCountdown();
     }, 250);
+    let pendingChoice = null;
+    function finishChoice(message) {
+      clearTimeout(pendingChoice?.timer);
+      pendingChoice = null;
+      $('teammateSelect').disabled = false;
+      $('confirmTeammate').disabled = false;
+      $('confirmTeammate').textContent = 'Confirmar compañero';
+      if (message) showToast(message);
+    }
+
+    function sendChoice(attempt) {
+      if (!socket.connected) {
+        attempt.waiting = true;
+        $('confirmTeammate').textContent = 'Esperando conexión…';
+        return;
+      }
+      attempt.waiting = false;
+      const connection = socket.id;
+      $('confirmTeammate').textContent = 'Confirmando…';
+      socket.emit('team_choose_teammate', { roomId: attempt.roomId, userId: attempt.userId }, result => {
+        if (pendingChoice !== attempt || connection !== socket.id) return;
+        if (result?.status === 'resync' && !attempt.retried) {
+          attempt.retried = true;
+          attempt.waiting = true;
+          $('confirmTeammate').textContent = 'Sincronizando…';
+          socket.emit('team_request_room_state', { roomId: attempt.roomId, userId: myUser });
+          return;
+        }
+        finishChoice(result?.status === 'ok' ? '' : result?.message || 'No se pudo confirmar. Intentá de nuevo.');
+      });
+    }
+
+    socket.on('disconnect', () => {
+      if (pendingChoice) {
+        pendingChoice.waiting = true;
+        $('confirmTeammate').textContent = 'Esperando conexión…';
+      }
+    });
     $('teammateForm').addEventListener('submit', e => {
       e.preventDefault();
-      if (state?.phase !== 'CHOOSING_TEAMMATE' || !state.teammateChoice?.canChoose) return;
+      if (pendingChoice || state?.phase !== 'CHOOSING_TEAMMATE' || !state.teammateChoice?.canChoose) return;
       const userId = $('teammateSelect').value;
-      if (userId) socket.emit('team_choose_teammate', { roomId: activeRoomId, userId });
+      if (!userId || activeRoomId !== state.roomId) return showToast('Revisá la mesa y elegí un compañero.');
+      const attempt = pendingChoice = { roomId: activeRoomId, userId };
+      $('teammateSelect').disabled = true;
+      $('confirmTeammate').disabled = true;
+      attempt.timer = setTimeout(() => {
+        if (pendingChoice !== attempt) return;
+        finishChoice('Sin respuesta del servidor. Si seguís en la elección, volvé a confirmar.');
+        requestLiveTeamState('teammate_timeout');
+      }, 6000);
+      sendChoice(attempt);
     });
 
     function renderWaiting(s) {
@@ -809,9 +869,13 @@
       $('leaveWaitingButton').classList.toggle('hidden', !!choice);
       $('teammateForm').classList.toggle('hidden', !choice?.canChoose);
       if (choice) {
-        teammateCountdownUntil = performance.now() + choice.secondsLeft * 1000;
+        teammateCountdownUntil = performance.now() + (choice.waitSeconds ?? choice.secondsLeft) * 1000;
+        if (choice.paused) reportChoiceVisibility();
         updateTeammateCountdown();
-        $('teammatePrompt').textContent = choice.canChoose ? 'Elegí a tu compañero' : 'El creador está eligiendo compañero';
+        $('teammatePrompt').textContent = choice.canChoose ? 'Elegí a tu compañero'
+          : s.mySeat === 0 ? 'No se reconoció tu sesión de creador. Volvé a iniciar sesión.'
+          : choice.paused ? 'Esperando que el creador vuelva a la mesa'
+          : 'El creador está eligiendo compañero';
         const users = s.players.filter(p => p.seat !== s.mySeat).map(p => p.userId);
         const key = JSON.stringify([s.roomId, users]);
         if (choice.canChoose && key !== teammateChoicesKey) {
@@ -1269,11 +1333,22 @@
     }
 
     function renderState(s) {
+      const attempt = pendingChoice;
+      if (attempt && (attempt.roomId !== s.roomId || s.phase !== 'CHOOSING_TEAMMATE')) {
+        const missed = attempt.roomId === s.roomId && s.phase === 'PLAYING' &&
+          !s.players.some(p => p.userId === attempt.userId && p.team === s.myTeam);
+        finishChoice(missed ? 'La partida empezó sin aplicar tu elección.' : '');
+      }
       state = s;
       activeRoomId = s.roomId;
       sessionStorage.setItem('team2v2_room', s.roomId);
       if (s.phase === 'WAITING' || s.phase === 'CHOOSING_TEAMMATE') renderWaiting(s);
       else renderGame(s);
+      if (pendingChoice?.waiting && socket.connected) {
+        if (!s.teammateChoice?.canChoose) return finishChoice('No pudimos validar tu sesión de creador.');
+        if ($('teammateSelect').value !== pendingChoice.userId) return finishChoice('Revisá tu elección y volvé a confirmar.');
+        sendChoice(pendingChoice);
+      }
     }
 
     function escapeHtml(value) {
@@ -1352,6 +1427,7 @@
       socket.emit('team_reconnect_room', { roomId: activeRoomId, userId: myUser });
     });
     socket.on('team_reconnect_failed', () => {
+      if (pendingChoice) finishChoice('No se pudo recuperar la mesa para confirmar tu elección.');
       sessionStorage.removeItem('team2v2_room');
       activeRoomId = null;
       showLobby();

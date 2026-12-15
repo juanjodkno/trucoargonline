@@ -20,6 +20,7 @@ import {
 const TEAM_TANTOS_MS = 3000;
 const TEAM_LAST_CARD_MS = 1000;
 const TEAM_CHOICE_MS = 80_000;
+const TEAM_CREATOR_WAIT_MS = 5 * 60_000;
 type TeamPhase = 'WAITING' | 'CHOOSING_TEAMMATE' | 'PLAYING' | 'MATCH_OVER';
 type TeamCallKind = 'TRUCO' | 'ENVIDO' | 'FLOR';
 
@@ -106,6 +107,10 @@ interface TeamRoom {
   tantoRevealAt?: number;
   teammateDeadline?: number;
   teammateTimer?: NodeJS.Timeout;
+  choiceRemaining?: number;
+  choicePresenceTimer?: NodeJS.Timeout;
+  choiceWaitingSince?: number;
+  choiceWaitLeft?: number;
   waitingLeaves?: number;
   round?: TeamTrucoRound;
   transitioning: boolean;
@@ -604,6 +609,8 @@ function startTeamDisconnectGrace(io: Server, room: TeamRoom, seat: TeamSeat) {
 }
 
 function restoreTeamSeatConnection(io: Server, socket: Socket, room: TeamRoom, seat: TeamSeat) {
+  if (room.phase === 'CHOOSING_TEAMMATE' && seat.userId === room.creatorId && seat.socketId !== socket.id)
+    pauseChoice(io, room);
   const wasDisconnected = !seat.connected || !!room.disconnectDeadlines[seat.seat];
   seat.socketId = socket.id;
   seat.connected = true;
@@ -792,7 +799,10 @@ function buildState(room: TeamRoom, mySeat: TeamSeat, canReadChat: boolean) {
     tantoResult: room.round?.isFinished || room.phase === 'MATCH_OVER' ? room.tantoResult || null : null,
     tantoRevealAt: room.tantoRevealAt || null,
     teammateChoice: room.phase === 'CHOOSING_TEAMMATE' ? {
-      secondsLeft: Math.max(0, Math.ceil(((room.teammateDeadline || 0) - Date.now()) / 1000)),
+      paused: !room.teammateDeadline,
+      waitSeconds: room.choiceWaitingSince == null ? undefined : Math.ceil(creatorWaitLeft(room) / 1000),
+      secondsLeft: Math.max(0, Math.ceil((room.teammateDeadline
+        ? room.teammateDeadline - Date.now() : room.choiceRemaining ?? TEAM_CHOICE_MS) / 1000)),
       canChoose: canReadChat && mySeat.userId === room.creatorId
     } : null,
     targetPoints: room.targetPoints,
@@ -1504,9 +1514,54 @@ function handleCall(io: Server, socket: Socket, room: TeamRoom, seat: TeamSeat, 
   }
 }
 
+// Las ausencias comparten un único máximo por mesa completa.
+function creatorWaitLeft(room: TeamRoom, now = Date.now()) {
+  const elapsed = room.choiceWaitingSince == null ? 0 : Math.max(0, now - room.choiceWaitingSince);
+  return Math.max(0, (room.choiceWaitLeft ?? TEAM_CREATOR_WAIT_MS) - elapsed);
+}
+
+// El creador puede estar en WhatsApp aunque Socket.IO siga conectado.
+function pauseChoice(io: Server, room: TeamRoom) {
+  if (room.phase !== 'CHOOSING_TEAMMATE' || room.choiceWaitingSince != null) return;
+  const now = Date.now();
+  room.choiceRemaining = room.teammateDeadline ? room.teammateDeadline - now : TEAM_CHOICE_MS;
+  if (room.choiceRemaining <= 0) return beginTeamMatch(io, room);
+  clearTimeout(room.teammateTimer);
+  clearTimeout(room.choicePresenceTimer);
+  room.teammateDeadline = undefined;
+  room.choiceWaitingSince = now;
+  room.teammateTimer = setTimeout(() => beginTeamMatch(io, room), creatorWaitLeft(room, now));
+}
+
+function resumeChoice(io: Server, room: TeamRoom) {
+  const starting = room.choiceWaitingSince != null;
+  if (starting) {
+    const now = Date.now();
+    room.choiceWaitLeft = creatorWaitLeft(room, now);
+    if (!room.choiceWaitLeft) return beginTeamMatch(io, room);
+    clearTimeout(room.teammateTimer);
+    room.choiceWaitingSince = undefined;
+    room.teammateDeadline = now + room.choiceRemaining!;
+    room.teammateTimer = setTimeout(() => beginTeamMatch(io, room), room.choiceRemaining);
+  }
+  // Si el navegador se suspende sin avisar, dejar de descontar tiempo.
+  clearTimeout(room.choicePresenceTimer);
+  room.choicePresenceTimer = setTimeout(() => {
+    if (room.phase !== 'CHOOSING_TEAMMATE') return;
+    pauseChoice(io, room);
+    sendRoomState(io, room);
+  }, 10000);
+  if (starting) sendRoomState(io, room);
+}
+
 function beginTeamMatch(io: Server, room: TeamRoom, teammate?: TeamSeat) {
   if (teamRooms.get(room.roomId) !== room || room.phase !== 'CHOOSING_TEAMMATE' || room.players.length !== 4) return;
   if (room.teammateTimer) clearTimeout(room.teammateTimer);
+  clearTimeout(room.choicePresenceTimer);
+  room.choicePresenceTimer = undefined;
+  room.choiceRemaining = undefined;
+  room.choiceWaitLeft = undefined;
+  room.choiceWaitingSince = undefined;
   room.teammateTimer = undefined;
   room.teammateDeadline = undefined;
   const original = getSeat(room, 2)!;
@@ -1723,8 +1778,7 @@ export function setupTeamSocketEvents(io: Server) {
 
         if (room.players.length === 4) {
           room.phase = 'CHOOSING_TEAMMATE';
-          room.teammateDeadline = Date.now() + TEAM_CHOICE_MS;
-          room.teammateTimer = setTimeout(() => beginTeamMatch(io, room), TEAM_CHOICE_MS);
+          pauseChoice(io, room);
         }
         sendRoomState(io, room);
         broadcastTables(io);
@@ -1740,15 +1794,39 @@ export function setupTeamSocketEvents(io: Server) {
       }
     });
 
-    socket.on('team_choose_teammate', (payload) => {
+    socket.on('team_choice_visibility', payload => {
       const room = teamRooms.get(String(payload?.roomId || ''));
-      if (!room || room.phase !== 'CHOOSING_TEAMMATE') return;
+      if (!room || room.phase !== 'CHOOSING_TEAMMATE' ||
+          getSeatBySocket(room, socket.id)?.userId !== room.creatorId ||
+          String(socket.data.tournamentUser || '').toLowerCase() !== room.creatorId.toLowerCase()) return;
+      if (payload.visible === true) resumeChoice(io, room);
+      else if (payload.visible === false && room.teammateDeadline) {
+        pauseChoice(io, room);
+        sendRoomState(io, room);
+      }
+    });
+
+    socket.on('team_choose_teammate', (payload, ack) => {
+      const reply = (status: string, message = '') => {
+        if (typeof ack === 'function') ack({ status, message });
+        else if (message) socket.emit('team_error', { message });
+      };
+      const room = teamRooms.get(String(payload?.roomId || ''));
+      if (!room || room.phase !== 'CHOOSING_TEAMMATE')
+        return reply('closed', 'La elección de compañero ya terminó.');
+      if (String(socket.data.tournamentUser || '').toLowerCase() !== room.creatorId.toLowerCase())
+        return reply('denied', 'Solo el creador con su sesión activa puede elegir. Revisá tu sesión.');
       const creator = getSeatBySocket(room, socket.id);
-      if (!creator || creator.userId !== room.creatorId ||
-          String(socket.data.tournamentUser || '').toLowerCase() !== creator.userId.toLowerCase()) return;
-      if (Date.now() >= (room.teammateDeadline || 0)) return beginTeamMatch(io, room);
+      if (!creator || creator.userId !== room.creatorId)
+        return reply('resync', 'La conexión cambió. Volvé a sincronizar la mesa.');
+      if (room.teammateDeadline ? Date.now() >= room.teammateDeadline : creatorWaitLeft(room) === 0) {
+        reply('closed', 'Se terminó el tiempo para elegir. Se mantienen los equipos originales.');
+        return beginTeamMatch(io, room);
+      }
       const teammate = room.players.find(p => p !== creator && p.userId === payload?.userId);
-      if (teammate) beginTeamMatch(io, room, teammate);
+      if (!teammate) return reply('invalid', 'Elegí a otro jugador de esta mesa.');
+      beginTeamMatch(io, room, teammate);
+      reply('ok');
     });
 
     socket.on('team_leave_waiting_room', async ({ roomId }) => {
@@ -1975,6 +2053,7 @@ export function setupTeamSocketEvents(io: Server) {
         // Si el socket ya fue reemplazado por una reconexión más nueva, no marcamos
         // al jugador como desconectado por el cierre del socket viejo.
         if (seat.socketId !== socket.id) continue;
+        if (room.phase === 'CHOOSING_TEAMMATE' && seat.userId === room.creatorId) pauseChoice(io, room);
         seat.connected = false;
         seat.socketId = undefined;
 
